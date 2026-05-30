@@ -1,0 +1,804 @@
+ARGS
+<!(--transcripts)transcripts>
+<!(--outdir/-o)outdir>
+<(--threads/-t)threads>
+  2
+<(--protein-db)protein-db>
+<(--db-type)db-type>
+<(--search-engine)search-engine>
+  diamond
+<(--evalue)evalue>
+  1e-5
+<(--max-target-seqs)max-target-seqs>
+  1
+<(--min-orf-aa)min-orf-aa>
+  50
+<(--go-map)go-map>
+<(--id-prefix)id-prefix>
+  denovo
+
+RUN
+<taffish>
+set -eu
+
+FLOW_NAME="rnaseq-denovo-annotation-flow"
+FLOW_VERSION="0.1.0-r1"
+
+transcripts_arg="::!(--transcripts)transcripts::"
+outdir_arg="::!(--outdir/-o)outdir::"
+threads="::(--threads/-t)threads::"
+protein_db_arg="::(--protein-db)protein-db::"
+db_type_arg="::(--db-type)db-type::"
+search_engine="::search-engine::"
+evalue="::evalue::"
+max_target_seqs="::max-target-seqs::"
+min_orf_aa="::min-orf-aa::"
+go_map_arg="::(--go-map)go-map::"
+id_prefix="::id-prefix::"
+force_arg="::(--force)force?::"
+
+if [ -n "$db_type_arg" ]; then
+    search_engine="$db_type_arg"
+fi
+
+export threads local_transcripts min_orf_aa td_dir proteins_fa
+export local_protein_db diamond_db raw_hits evalue max_target_seqs
+
+started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+flow_log=""
+tab=$(printf '\t')
+
+log() {
+    printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$FLOW_NAME" "$*" >&2
+    if [ -n "$flow_log" ]; then
+        printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$FLOW_NAME" "$*" >> "$flow_log"
+    fi
+}
+
+fail() {
+    log "ERROR: $*"
+    exit 1
+}
+
+sq() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+json_string() {
+    printf '%s' "$1" | awk '
+        BEGIN {
+            ORS = ""
+            bs = sprintf("%c", 92)
+            dq = sprintf("%c", 34)
+            tabc = sprintf("%c", 9)
+            cr = sprintf("%c", 13)
+            printf dq
+        }
+        {
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == bs) {
+                    printf "%s%s", bs, bs
+                } else if (c == dq) {
+                    printf "%s%s", bs, dq
+                } else if (c == tabc) {
+                    printf "%st", bs
+                } else if (c == cr) {
+                    printf "%sr", bs
+                } else {
+                    printf "%s", c
+                }
+            }
+        }
+        END {
+            printf dq
+        }
+    '
+}
+
+resolve_path() {
+    path_value=$1
+    base_dir=$2
+    case "$path_value" in
+        '') printf '\n' ;;
+        /*) printf '%s\n' "$path_value" ;;
+        *) printf '%s/%s\n' "$base_dir" "$path_value" ;;
+    esac
+}
+
+is_true() {
+    case "$1" in
+        T|t|true|TRUE|True|1|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+record_command() {
+    step_name=$1
+    cmd=$2
+    printf '\n# [%s]\n%s\n' "$step_name" "$cmd" >> "$commands_file"
+}
+
+metric_value() {
+    file=$1
+    key=$2
+    awk -F '\t' -v key="$key" '$1 == key { print $2; found = 1; exit } END { if (!found) print 0 }' "$file"
+}
+
+for core_cmd in awk cat chmod cksum cp date dirname find grep head mkdir rm sed sort tail wc; do
+    command -v "$core_cmd" >/dev/null 2>&1 || fail "missing required shell utility: $core_cmd"
+done
+
+case "$threads" in
+    ''|*[!0-9]*) fail "--threads must be a positive integer" ;;
+    0) fail "--threads must be greater than zero" ;;
+esac
+
+case "$min_orf_aa" in
+    ''|*[!0-9]*) fail "--min-orf-aa must be a positive integer" ;;
+    0) fail "--min-orf-aa must be greater than zero" ;;
+esac
+
+case "$max_target_seqs" in
+    ''|*[!0-9]*) fail "--max-target-seqs must be a positive integer" ;;
+    0) fail "--max-target-seqs must be greater than zero" ;;
+esac
+
+case "$search_engine" in
+    diamond) ;;
+    mmseqs2|blast)
+        fail "--db-type/--search-engine $search_engine is reserved for a later release; 0.1.0-r1 supports diamond"
+        ;;
+    *) fail "--db-type/--search-engine must be diamond" ;;
+esac
+
+case "$outdir_arg" in
+    ''|'.'|'..'|'/') fail "--outdir must be a dedicated output directory" ;;
+esac
+
+cwd=$(pwd)
+transcripts_path=$(resolve_path "$transcripts_arg" "$cwd")
+outdir=$(resolve_path "$outdir_arg" "$cwd")
+protein_db_path=$(resolve_path "$protein_db_arg" "$cwd")
+go_map_path=$(resolve_path "$go_map_arg" "$cwd")
+
+[ -r "$transcripts_path" ] || fail "cannot read --transcripts: $transcripts_path"
+grep '^>' "$transcripts_path" >/dev/null 2>&1 || fail "--transcripts does not look like a FASTA file with records: $transcripts_path"
+
+have_protein_db=no
+if [ -n "$protein_db_arg" ]; then
+    [ -r "$protein_db_path" ] || fail "cannot read --protein-db: $protein_db_path"
+    grep '^>' "$protein_db_path" >/dev/null 2>&1 || fail "--protein-db must be a protein FASTA file for 0.1.0-r1: $protein_db_path"
+    have_protein_db=yes
+fi
+
+have_go_map=no
+if [ -n "$go_map_arg" ]; then
+    [ -r "$go_map_path" ] || fail "cannot read --go-map: $go_map_path"
+    have_go_map=yes
+fi
+
+if [ "$have_go_map" = yes ] && [ "$have_protein_db" = no ]; then
+    fail "--go-map requires --protein-db because GO terms are transferred from best-hit subject IDs"
+fi
+
+if [ -e "$outdir" ]; then
+    if is_true "$force_arg"; then
+        [ -d "$outdir" ] || fail "--outdir exists and is not a directory: $outdir"
+        rm -rf "$outdir/00_inputs" "$outdir/01_logs" "$outdir/02_intermediate" "$outdir/03_results" "$outdir/04_reports" "$outdir/run.manifest.json"
+    else
+        fail "--outdir already exists: $outdir (use --force to replace rnaseq-denovo-annotation-flow outputs)"
+    fi
+fi
+
+inputs_dir="$outdir/00_inputs"
+logs_dir="$outdir/01_logs"
+logs_steps_dir="$logs_dir/steps"
+intermediate_dir="$outdir/02_intermediate"
+results_dir="$outdir/03_results"
+reports_dir="$outdir/04_reports"
+td_dir="$intermediate_dir/transdecoder"
+similarity_dir="$intermediate_dir/similarity"
+coding_dir="$results_dir/coding"
+annotation_dir="$results_dir/annotation"
+gene_sets_dir="$results_dir/gene_sets"
+
+mkdir -p \
+    "$inputs_dir" \
+    "$logs_steps_dir" \
+    "$td_dir" \
+    "$similarity_dir" \
+    "$coding_dir" \
+    "$annotation_dir" \
+    "$gene_sets_dir" \
+    "$reports_dir"
+
+flow_log="$logs_dir/flow.log"
+commands_file="$reports_dir/commands.sh"
+versions_file="$reports_dir/versions.tsv"
+methods_file="$reports_dir/methods.txt"
+flow_summary_file="$reports_dir/flow_summary.tsv"
+annotation_summary_file="$reports_dir/annotation_summary.tsv"
+manifest_file="$outdir/run.manifest.json"
+annotation_inputs="$inputs_dir/annotation_inputs.tsv"
+local_transcripts="$inputs_dir/transcripts.fa"
+local_protein_db="$inputs_dir/protein_db.faa"
+local_go_map="$inputs_dir/go_map.tsv"
+transcript_ids_file="$intermediate_dir/transcript_ids.tsv"
+protein_map="$intermediate_dir/protein_map.tsv"
+go_map_norm="$intermediate_dir/go_map.normalized.tsv"
+raw_hits="$similarity_dir/protein_hits.raw.tsv"
+normalized_hits="$annotation_dir/protein_hits.tsv"
+transcript_annotation="$annotation_dir/transcript_annotation.tsv"
+id_mapping="$annotation_dir/id_mapping.tsv"
+longest_orfs_out="$coding_dir/longest_orfs.pep"
+cds_out="$coding_dir/cds.fa"
+proteins_fa="$coding_dir/proteins.fa"
+denovo_gmt="$gene_sets_dir/denovo_go.gmt"
+denovo_background="$gene_sets_dir/denovo_background.tsv"
+
+: > "$flow_log"
+{
+    printf '#!/bin/sh\n'
+    printf 'set -eu\n\n'
+    printf '# Generated by %s %s at %s\n' "$FLOW_NAME" "$FLOW_VERSION" "$started_at"
+    printf '# Re-run from a shell with the same input paths and TAFFISH dependency commands in PATH.\n\n'
+} > "$commands_file"
+chmod +x "$commands_file"
+
+{
+    printf 'tool\tversion\tsource\n'
+    printf 'rnaseq-denovo-annotation-flow\t%s\ttaffish flow\n' "$FLOW_VERSION"
+    printf 'taf-diamond\t2.2.1-r1\ttaffish dependency\n'
+    printf 'taf-seqkit\t2.13.0-r2\ttaffish dependency\n'
+    printf 'taf-transdecoder\t6.0.0-r1\ttaffish dependency\n'
+} > "$versions_file"
+
+log "begin $FLOW_NAME $FLOW_VERSION"
+
+cp "$transcripts_path" "$local_transcripts"
+transcripts_cksum=$(cksum "$local_transcripts" | awk '{ print $1 ":" $2 }')
+if [ "$have_protein_db" = yes ]; then
+    cp "$protein_db_path" "$local_protein_db"
+    protein_db_cksum=$(cksum "$local_protein_db" | awk '{ print $1 ":" $2 }')
+else
+    protein_db_cksum="none"
+fi
+if [ "$have_go_map" = yes ]; then
+    cp "$go_map_path" "$local_go_map"
+    go_map_cksum=$(cksum "$local_go_map" | awk '{ print $1 ":" $2 }')
+else
+    go_map_cksum="none"
+fi
+
+awk '
+    /^>/ {
+        id = $0
+        sub(/^>/, "", id)
+        sub(/[ \t].*$/, "", id)
+        if (id == "") {
+            print "rnaseq-denovo-annotation-flow: empty FASTA id" > "/dev/stderr"
+            exit 2
+        }
+        if (id in seen) {
+            print "rnaseq-denovo-annotation-flow: duplicate FASTA id: " id > "/dev/stderr"
+            exit 2
+        }
+        seen[id] = 1
+        print id
+        count++
+    }
+    END {
+        if (count < 1) {
+            print "rnaseq-denovo-annotation-flow: no transcript FASTA records" > "/dev/stderr"
+            exit 2
+        }
+    }
+' "$local_transcripts" > "$transcript_ids_file" || exit $?
+transcript_count=$(wc -l < "$transcript_ids_file" | awk '{ print $1 + 0 }')
+
+if [ "$have_go_map" = yes ]; then
+    awk -F '\t' -v OFS='\t' '
+        function die(msg) {
+            print "rnaseq-denovo-annotation-flow: " msg > "/dev/stderr"
+            exit 2
+        }
+        BEGIN {
+            print "subject_id", "go_id", "go_name", "namespace"
+        }
+        {
+            for (i = 1; i <= NF; i++) sub(/\r$/, "", $i)
+        }
+        NR == 1 {
+            for (i = 1; i <= NF; i++) col[$i] = i
+            if (!("subject_id" in col)) die("GO map header must include subject_id")
+            if (!("go_id" in col)) die("GO map header must include go_id")
+            name_col = ("go_name" in col) ? col["go_name"] : (("term_name" in col) ? col["term_name"] : 0)
+            ns_col = ("namespace" in col) ? col["namespace"] : (("ontology" in col) ? col["ontology"] : 0)
+            next
+        }
+        NF == 0 || $0 ~ /^[ \t]*$/ {
+            next
+        }
+        {
+            subject = $(col["subject_id"])
+            go = $(col["go_id"])
+            name = name_col ? $(name_col) : go
+            ns = ns_col ? $(ns_col) : "unknown"
+            if (subject == "" || go == "") die("empty subject_id or go_id on line " NR)
+            key = subject SUBSEP go
+            if (!(key in seen)) {
+                seen[key] = 1
+                print subject, go, name, ns
+                count++
+            }
+        }
+        END {
+            if (NR == 0) die("GO map is empty")
+            if (count < 1) die("GO map has no usable rows")
+        }
+    ' "$local_go_map" > "$go_map_norm" || exit $?
+else
+    printf 'subject_id\tgo_id\tgo_name\tnamespace\n' > "$go_map_norm"
+fi
+
+{
+    printf 'role\tpath\tchecksum\n'
+    printf 'transcripts\t%s\t%s\n' "$transcripts_path" "$transcripts_cksum"
+    if [ "$have_protein_db" = yes ]; then
+        printf 'protein_db\t%s\t%s\n' "$protein_db_path" "$protein_db_cksum"
+    else
+        printf 'protein_db\tnone\tnone\n'
+    fi
+    if [ "$have_go_map" = yes ]; then
+        printf 'go_map\t%s\t%s\n' "$go_map_path" "$go_map_cksum"
+    else
+        printf 'go_map\tnone\tnone\n'
+    fi
+} > "$annotation_inputs"
+
+{
+    printf 'flow\t%s\n' "$FLOW_NAME"
+    printf 'version\t%s\n' "$FLOW_VERSION"
+    printf 'transcripts\t%s\n' "$transcripts_path"
+    printf 'transcript_count\t%s\n' "$transcript_count"
+    printf 'transcripts_cksum\t%s\n' "$transcripts_cksum"
+    printf 'protein_db\t%s\n' "${protein_db_path:-none}"
+    printf 'protein_db_cksum\t%s\n' "$protein_db_cksum"
+    printf 'go_map\t%s\n' "${go_map_path:-none}"
+    printf 'go_map_cksum\t%s\n' "$go_map_cksum"
+    printf 'search_engine\t%s\n' "$search_engine"
+    printf 'threads\t%s\n' "$threads"
+    printf 'min_orf_aa\t%s\n' "$min_orf_aa"
+    printf 'evalue\t%s\n' "$evalue"
+    printf 'max_target_seqs\t%s\n' "$max_target_seqs"
+    printf 'id_prefix\t%s\n' "$id_prefix"
+} > "$logs_steps_dir/01_validate_inputs.log"
+
+log "validated $transcript_count transcript(s)"
+
+step_name="02_transcript_stats"
+step_log="$logs_steps_dir/${step_name}.log"
+transcript_stats_file="$reports_dir/transcript_stats.tsv"
+cmd="taf-seqkit-v2.13.0-r2 seqkit stats -a -T $(sq "$local_transcripts")"
+record_command "$step_name" "$cmd"
+log "START $step_name"
+if {
+    printf '# step: %s\n' "$step_name" > "$step_log"
+    printf '# command: %s\n' "$cmd" >> "$step_log"
+    [[taf: taf-seqkit-v2.13.0-r2 seqkit stats -a -T '"$local_transcripts"' ]] </dev/null > "$transcript_stats_file" 2>> "$step_log"
+}; then
+    log "DONE  $step_name"
+else
+    status=$?
+    log "FAIL  $step_name; see $step_log"
+    exit "$status"
+fi
+
+step_name="03_transdecoder_longorfs"
+step_log="$logs_steps_dir/${step_name}.log"
+cmd="taf-transdecoder-v6.0.0-r1 TransDecoder.LongOrfs -t $(sq "$local_transcripts") -m $(sq "$min_orf_aa") -O $(sq "$td_dir")"
+record_command "$step_name" "$cmd"
+log "START $step_name"
+if {
+    printf '# step: %s\n' "$step_name"
+    printf '# command: %s\n' "$cmd"
+    [[taf: taf-transdecoder-v6.0.0-r1 TransDecoder.LongOrfs -t '"$local_transcripts"' -m '"$min_orf_aa"' -O '"$td_dir"' ]] </dev/null
+} > "$step_log" 2>&1; then
+    log "DONE  $step_name"
+else
+    status=$?
+    log "FAIL  $step_name; see $step_log"
+    exit "$status"
+fi
+
+step_name="03_transdecoder_predict"
+step_log="$logs_steps_dir/${step_name}.log"
+cmd="taf-transdecoder-v6.0.0-r1 TransDecoder.Predict -t $(sq "$local_transcripts") --single_best_only --no_refine_starts -O $(sq "$td_dir")"
+record_command "$step_name" "$cmd"
+log "START $step_name"
+if {
+    printf '# step: %s\n' "$step_name"
+    printf '# command: %s\n' "$cmd"
+    [[taf: taf-transdecoder-v6.0.0-r1 TransDecoder.Predict -t '"$local_transcripts"' --single_best_only --no_refine_starts -O '"$td_dir"' ]] </dev/null
+} > "$step_log" 2>&1; then
+    log "DONE  $step_name"
+else
+    status=$?
+    log "FAIL  $step_name; see $step_log"
+    exit "$status"
+fi
+
+td_pep=$(find "$td_dir" -type f -name '*.transdecoder.pep' | head -n 1)
+td_cds=$(find "$td_dir" -type f -name '*.transdecoder.cds' | head -n 1)
+td_longest=$(find "$td_dir" -type f -path '*.transdecoder_dir/longest_orfs.pep' | head -n 1)
+[ -s "$td_pep" ] || fail "TransDecoder did not produce a non-empty .transdecoder.pep file; try lowering --min-orf-aa"
+[ -s "$td_cds" ] || fail "TransDecoder did not produce a non-empty .transdecoder.cds file"
+[ -s "$td_longest" ] || fail "TransDecoder did not produce longest_orfs.pep"
+cp "$td_pep" "$proteins_fa"
+cp "$td_cds" "$cds_out"
+cp "$td_longest" "$longest_orfs_out"
+
+awk -v OFS='\t' '
+    function flush() {
+        if (protein_id == "") return
+        tx = protein_id
+        base = protein_id
+        sub(/\.p[0-9]+$/, "", base)
+        if (base != protein_id) {
+            tx = base
+        } else if (desc ~ /:/) {
+            desc2 = desc
+            sub(/^.*\(/, "", desc2)
+            sub(/:.*$/, "", desc2)
+            if (desc2 != "") tx = desc2
+        }
+        status = (length(seq) > 0) ? "coding" : "empty"
+        print tx, protein_id, length(seq), status
+    }
+    BEGIN {
+        print "transcript_id", "protein_id", "protein_length_aa", "coding_status"
+    }
+    /^>/ {
+        flush()
+        desc = $0
+        sub(/^>/, "", desc)
+        protein_id = desc
+        sub(/[ \t].*$/, "", protein_id)
+        seq = ""
+        next
+    }
+    {
+        gsub(/[ \t\r]/, "", $0)
+        seq = seq $0
+    }
+    END {
+        flush()
+    }
+' "$proteins_fa" > "$protein_map"
+protein_count=$(awk 'NR > 1 { c++ } END { print c + 0 }' "$protein_map")
+[ "$protein_count" -gt 0 ] || fail "TransDecoder protein map is empty"
+
+if [ "$have_protein_db" = yes ]; then
+    step_name="04_diamond_makedb"
+    step_log="$logs_steps_dir/${step_name}.log"
+    diamond_db="$similarity_dir/protein_db"
+    cmd="taf-diamond-v2.2.1-r1 diamond makedb --in $(sq "$local_protein_db") --db $(sq "$diamond_db") --threads $(sq "$threads")"
+    record_command "$step_name" "$cmd"
+    log "START $step_name"
+    if {
+        printf '# step: %s\n' "$step_name"
+        printf '# command: %s\n' "$cmd"
+        [[taf: taf-diamond-v2.2.1-r1 diamond makedb --in '"$local_protein_db"' --db '"$diamond_db"' --threads '"$threads"' ]] </dev/null
+    } > "$step_log" 2>&1; then
+        log "DONE  $step_name"
+    else
+        status=$?
+        log "FAIL  $step_name; see $step_log"
+        exit "$status"
+    fi
+
+    step_name="04_diamond_blastp"
+    step_log="$logs_steps_dir/${step_name}.log"
+    cmd="taf-diamond-v2.2.1-r1 diamond blastp --db $(sq "$diamond_db") --query $(sq "$proteins_fa") --out $(sq "$raw_hits") --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore stitle --threads $(sq "$threads") --max-target-seqs $(sq "$max_target_seqs") --evalue $(sq "$evalue")"
+    record_command "$step_name" "$cmd"
+    log "START $step_name"
+    if {
+        printf '# step: %s\n' "$step_name"
+        printf '# command: %s\n' "$cmd"
+        [[taf: taf-diamond-v2.2.1-r1 diamond blastp --db '"$diamond_db"' --query '"$proteins_fa"' --out '"$raw_hits"' --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore stitle --threads '"$threads"' --max-target-seqs '"$max_target_seqs"' --evalue '"$evalue"' ]] </dev/null
+    } > "$step_log" 2>&1; then
+        log "DONE  $step_name"
+    else
+        status=$?
+        log "FAIL  $step_name; see $step_log"
+        exit "$status"
+    fi
+else
+    printf 'DIAMOND search skipped because --protein-db was not provided.\n' > "$logs_steps_dir/04_diamond_makedb.log"
+    printf 'DIAMOND search skipped because --protein-db was not provided.\n' > "$logs_steps_dir/04_diamond_blastp.log"
+    : > "$raw_hits"
+    log "skipping similarity search because --protein-db was not provided"
+fi
+
+step_name="05_annotation_tables"
+step_log="$logs_steps_dir/${step_name}.log"
+log "START $step_name"
+if {
+    printf '# step: %s\n' "$step_name"
+    printf '# build normalized hits, transcript annotations, and ID mapping\n'
+    awk -F '\t' -v OFS='\t' '
+        BEGIN {
+            print "protein_id", "subject_id", "percent_identity", "alignment_length", "mismatch", "gapopen", "qstart", "qend", "sstart", "send", "evalue", "bitscore", "subject_title", "rank"
+        }
+        NF > 0 {
+            protein = $1
+            rank[protein]++
+            title = (NF >= 13) ? $13 : $2
+            print $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, title, rank[protein]
+        }
+    ' "$raw_hits" > "$normalized_hits"
+
+    awk -F '\t' -v OFS='\t' -v hits="$normalized_hits" -v go="$go_map_norm" '
+        BEGIN {
+            while ((getline line < hits) > 0) {
+                n = split(line, a, "\t")
+                if (n < 14 || a[1] == "protein_id") continue
+                if (a[14] == "1" && !(a[1] in best_subject)) {
+                    best_subject[a[1]] = a[2]
+                    best_pident[a[1]] = a[3]
+                    best_evalue[a[1]] = a[11]
+                    best_bitscore[a[1]] = a[12]
+                    best_title[a[1]] = a[13]
+                }
+            }
+            close(hits)
+            while ((getline line < go) > 0) {
+                n = split(line, g, "\t")
+                if (n < 4 || g[1] == "subject_id") continue
+                subject = g[1]
+                goterm = g[2]
+                if (subject_go[subject] == "") {
+                    subject_go[subject] = goterm
+                } else {
+                    subject_go[subject] = subject_go[subject] ";" goterm
+                }
+            }
+            close(go)
+            print "transcript_id", "protein_id", "coding_status", "protein_length_aa", "best_hit_id", "best_hit_title", "percent_identity", "evalue", "bitscore", "go_terms", "annotation_status"
+        }
+        NR == 1 {
+            next
+        }
+        {
+            tx = $1
+            protein = $2
+            len = $3
+            coding = $4
+            if (protein in best_subject) {
+                subject = best_subject[protein]
+                goterms = (subject in subject_go) ? subject_go[subject] : ""
+                status = (goterms == "") ? "homology_hit" : "homology_hit_with_go"
+                print tx, protein, coding, len, subject, best_title[protein], best_pident[protein], best_evalue[protein], best_bitscore[protein], goterms, status
+            } else {
+                print tx, protein, coding, len, "", "", "", "", "", "", "no_hit"
+            }
+        }
+    ' "$protein_map" > "$transcript_annotation"
+
+    awk -F '\t' -v OFS='\t' -v prefix="$id_prefix" '
+        BEGIN {
+            print "transcript_id", "protein_id", "denovo_feature_id", "best_hit_id", "annotation_status"
+        }
+        NR == 1 {
+            next
+        }
+        {
+            feature = $1
+            print $1, $2, feature, $5, $11
+        }
+    ' "$transcript_annotation" > "$id_mapping"
+} > "$step_log" 2>&1; then
+    log "DONE  $step_name"
+else
+    status=$?
+    log "FAIL  $step_name; see $step_log"
+    exit "$status"
+fi
+
+step_name="06_gene_sets"
+step_log="$logs_steps_dir/${step_name}.log"
+log "START $step_name"
+gene_set_status="skipped"
+if {
+    printf '# step: %s\n' "$step_name"
+    if [ "$have_go_map" = yes ]; then
+        awk -F '\t' -v OFS='\t' -v go="$go_map_norm" '
+            BEGIN {
+                while ((getline line < go) > 0) {
+                    n = split(line, g, "\t")
+                    if (n < 4 || g[1] == "subject_id") continue
+                    label = g[2]
+                    if (g[3] != "" && g[3] != g[2]) label = label "|" g[3]
+                    if (g[4] != "") label = label " [" g[4] "]"
+                    go_label[g[2]] = label
+                }
+                close(go)
+            }
+            NR == 1 {
+                next
+            }
+            {
+                tx = $1
+                split($10, terms, ";")
+                for (i in terms) {
+                    goid = terms[i]
+                    if (goid == "") continue
+                    key = goid SUBSEP tx
+                    if (!(key in seen)) {
+                        seen[key] = 1
+                        label = (goid in go_label) ? go_label[goid] : goid
+                        print goid, label, tx
+                    }
+                }
+            }
+        ' "$transcript_annotation" | sort -t "$tab" -k1,1 -k3,3 > "$similarity_dir/go_members.tmp.tsv"
+
+        if [ -s "$similarity_dir/go_members.tmp.tsv" ]; then
+            awk -F '\t' -v OFS='\t' '
+                {
+                    go = $1
+                    label = $2
+                    tx = $3
+                    if (go != current && current != "") {
+                        print current, current_label, members
+                        members = ""
+                    }
+                    current = go
+                    current_label = label
+                    if (members == "") members = tx
+                    else members = members OFS tx
+                }
+                END {
+                    if (current != "") print current, current_label, members
+                }
+            ' "$similarity_dir/go_members.tmp.tsv" > "$denovo_gmt"
+            {
+                printf 'gene_id\n'
+                awk -F '\t' 'NR > 1 { print $1 }' "$protein_map" | sort -u
+            } > "$denovo_background"
+            gene_set_status="generated"
+            printf 'Generated denovo_go.gmt and denovo_background.tsv from best-hit GO mapping.\n'
+        else
+            printf 'GO map was provided, but no best-hit transcripts had transferable GO terms.\n'
+        fi
+    else
+        printf 'GO set generation skipped because --go-map was not provided.\n'
+    fi
+} > "$step_log" 2>&1; then
+    log "DONE  $step_name"
+else
+    status=$?
+    log "FAIL  $step_name; see $step_log"
+    exit "$status"
+fi
+
+hit_count=$(awk -F '\t' 'NR > 1 && $14 == "1" { c++ } END { print c + 0 }' "$normalized_hits")
+annotated_transcripts=$(awk -F '\t' 'NR > 1 && $11 != "no_hit" { seen[$1] = 1 } END { for (x in seen) c++; print c + 0 }' "$transcript_annotation")
+go_annotated_transcripts=$(awk -F '\t' 'NR > 1 && $10 != "" { seen[$1] = 1 } END { for (x in seen) c++; print c + 0 }' "$transcript_annotation")
+go_term_count=$(awk -F '\t' 'NR > 1 { seen[$2] = 1 } END { for (x in seen) c++; print c + 0 }' "$go_map_norm")
+if [ -s "$denovo_gmt" ]; then
+    gene_set_count=$(wc -l < "$denovo_gmt" | awk '{ print $1 + 0 }')
+else
+    gene_set_count=0
+fi
+if [ -s "$denovo_background" ]; then
+    background_count=$(awk 'NR > 1 { c++ } END { print c + 0 }' "$denovo_background")
+else
+    background_count=0
+fi
+
+{
+    printf 'metric\tvalue\n'
+    printf 'transcript_count\t%s\n' "$transcript_count"
+    printf 'predicted_protein_count\t%s\n' "$protein_count"
+    printf 'best_hit_count\t%s\n' "$hit_count"
+    printf 'annotated_transcript_count\t%s\n' "$annotated_transcripts"
+    printf 'go_annotated_transcript_count\t%s\n' "$go_annotated_transcripts"
+    printf 'go_term_count\t%s\n' "$go_term_count"
+    printf 'gene_set_count\t%s\n' "$gene_set_count"
+    printf 'background_count\t%s\n' "$background_count"
+    printf 'search_engine\t%s\n' "$search_engine"
+    printf 'protein_db_provided\t%s\n' "$have_protein_db"
+    printf 'go_map_provided\t%s\n' "$have_go_map"
+    printf 'gene_set_status\t%s\n' "$gene_set_status"
+} > "$annotation_summary_file"
+
+{
+    printf 'flow\t%s\n' "$FLOW_NAME"
+    printf 'version\t%s\n' "$FLOW_VERSION"
+    printf 'transcript_count\t%s\n' "$transcript_count"
+    printf 'predicted_protein_count\t%s\n' "$protein_count"
+    printf 'best_hit_count\t%s\n' "$hit_count"
+    printf 'annotated_transcript_count\t%s\n' "$annotated_transcripts"
+    printf 'go_annotated_transcript_count\t%s\n' "$go_annotated_transcripts"
+    printf 'gene_set_count\t%s\n' "$gene_set_count"
+    printf 'background_count\t%s\n' "$background_count"
+    printf 'search_engine\t%s\n' "$search_engine"
+    printf 'min_orf_aa\t%s\n' "$min_orf_aa"
+    printf 'protein_db_provided\t%s\n' "$have_protein_db"
+    printf 'go_map_provided\t%s\n' "$have_go_map"
+} > "$flow_summary_file"
+
+cat > "$methods_file" <<EOF_METHODS
+$FLOW_NAME $FLOW_VERSION annotates assembled de novo transcript sequences.
+Input transcript FASTA records were copied into the output directory without modification.
+TransDecoder 6.0.0-r1 was used to predict candidate protein-coding ORFs with --single_best_only and --no_refine_starts.
+When --protein-db was provided, DIAMOND 2.2.1-r1 built a local database from the supplied protein FASTA and searched predicted proteins with blastp.
+The resulting annotation tables report homology evidence and transferred GO terms, not manually curated gene functions.
+No biological database was downloaded at runtime; protein and GO resources were supplied explicitly by the user.
+EOF_METHODS
+
+completed_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+{
+    printf '{\n'
+    printf '  "flow": "rnaseq-denovo-annotation-flow",\n'
+    printf '  "version": "%s",\n' "$FLOW_VERSION"
+    printf '  "started_at": "%s",\n' "$started_at"
+    printf '  "completed_at": "%s",\n' "$completed_at"
+    printf '  "inputs": {\n'
+    printf '    "transcripts": %s,\n' "$(json_string "$transcripts_path")"
+    if [ "$have_protein_db" = yes ]; then
+        printf '    "protein_db": %s,\n' "$(json_string "$protein_db_path")"
+    else
+        printf '    "protein_db": null,\n'
+    fi
+    if [ "$have_go_map" = yes ]; then
+        printf '    "go_map": %s\n' "$(json_string "$go_map_path")"
+    else
+        printf '    "go_map": null\n'
+    fi
+    printf '  },\n'
+    printf '  "parameters": {\n'
+    printf '    "threads": %s,\n' "$threads"
+    printf '    "search_engine": %s,\n' "$(json_string "$search_engine")"
+    printf '    "evalue": %s,\n' "$(json_string "$evalue")"
+    printf '    "max_target_seqs": %s,\n' "$max_target_seqs"
+    printf '    "min_orf_aa": %s,\n' "$min_orf_aa"
+    printf '    "id_prefix": %s\n' "$(json_string "$id_prefix")"
+    printf '  },\n'
+    printf '  "outputs": {\n'
+    printf '    "proteins": %s,\n' "$(json_string "$proteins_fa")"
+    printf '    "cds": %s,\n' "$(json_string "$cds_out")"
+    printf '    "protein_hits": %s,\n' "$(json_string "$normalized_hits")"
+    printf '    "transcript_annotation": %s,\n' "$(json_string "$transcript_annotation")"
+    printf '    "id_mapping": %s,\n' "$(json_string "$id_mapping")"
+    if [ -s "$denovo_gmt" ]; then
+        printf '    "denovo_go_gmt": %s,\n' "$(json_string "$denovo_gmt")"
+    else
+        printf '    "denovo_go_gmt": null,\n'
+    fi
+    if [ -s "$denovo_background" ]; then
+        printf '    "denovo_background": %s,\n' "$(json_string "$denovo_background")"
+    else
+        printf '    "denovo_background": null,\n'
+    fi
+    printf '    "annotation_summary": %s\n' "$(json_string "$annotation_summary_file")"
+    printf '  },\n'
+    printf '  "metrics": {\n'
+    printf '    "transcript_count": %s,\n' "$transcript_count"
+    printf '    "predicted_protein_count": %s,\n' "$protein_count"
+    printf '    "best_hit_count": %s,\n' "$hit_count"
+    printf '    "go_annotated_transcript_count": %s,\n' "$go_annotated_transcripts"
+    printf '    "gene_set_count": %s\n' "$gene_set_count"
+    printf '  },\n'
+    printf '  "dependencies": {\n'
+    printf '    "taf-diamond": "2.2.1-r1",\n'
+    printf '    "taf-seqkit": "2.13.0-r2",\n'
+    printf '    "taf-transdecoder": "6.0.0-r1"\n'
+    printf '  }\n'
+    printf '}\n'
+} > "$manifest_file"
+
+log "completed. Annotation table: $transcript_annotation"
+log "reports: $reports_dir"

@@ -1,0 +1,4 @@
+subject_id	go_id	go_name	namespace
+protA	GO:0008150	biological_process	biological_process
+protA	GO:0009987	cellular process	biological_process
+protB	GO:0004672	protein kinase activity	molecular_function
