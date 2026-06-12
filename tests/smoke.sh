@@ -57,7 +57,7 @@ taf check
 echo "[SMOKE] taf build"
 taf build
 
-flow_cmd="$project_dir/target/taf-rnaseq-denovo-annotation-flow-v0.1.0-r1"
+flow_cmd="$project_dir/target/taf-rnaseq-denovo-annotation-flow-v0.2.0-r1"
 if [ ! -x "$flow_cmd" ]; then
     echo "smoke: built flow command is missing or not executable: $flow_cmd" >&2
     exit 1
@@ -81,7 +81,8 @@ echo "[SMOKE] rnaseq-denovo-annotation-flow tiny fixture"
         --threads 1 \
         --min-orf-aa 10 \
         --evalue 1e-3 \
-        --max-target-seqs 1
+        --max-target-seqs 1 \
+        @diamond-blastp-step: --max-hsps 1 @:
 )
 
 out="$run_dir/denovo-annotation-out"
@@ -118,6 +119,7 @@ test -s "$out/run.manifest.json"
 
 grep -F 'taf-transdecoder-v6.0.0-r1' "$out/04_reports/commands.sh" >/dev/null
 grep -F 'taf-diamond-v2.2.1-r1' "$out/04_reports/commands.sh" >/dev/null
+grep -F -- '--max-hsps 1' "$out/04_reports/commands.sh" >/dev/null
 grep -F 'taf-seqkit-v2.13.0-r2' "$out/04_reports/commands.sh" >/dev/null
 grep -F 'taf-transdecoder	6.0.0-r1' "$out/04_reports/versions.tsv" >/dev/null
 grep -F 'taf-diamond	2.2.1-r1' "$out/04_reports/versions.tsv" >/dev/null

@@ -1,15 +1,10 @@
-rnaseq-denovo-annotation-flow 0.1.0-r1
+rnaseq-denovo-annotation-flow 0.2.0-r1
 
 Purpose:
   Predict coding sequences from assembled de novo transcripts and attach
   explicit homology evidence from a user-supplied protein FASTA database. When
   a compatible GO map is also supplied, the flow can create de novo transcript
   GMT/background files for enrichment workflows.
-
-Flow family role:
-  This is the third de novo RNA-seq subflow. It consumes the filtered transcript
-  FASTA from rnaseq-denovo-assembly-flow. It does not quantify expression; use
-  rnaseq-denovo-expression-flow for transcript counts and TPM.
 
 Usage:
   taf-rnaseq-denovo-annotation-flow \
@@ -43,7 +38,7 @@ Common options:
 
   --db-type diamond
   --search-engine diamond
-      Search engine. 0.1.0-r1 supports DIAMOND only. MMseqs2 and BLAST are
+      Search engine. 0.2.0-r1 supports DIAMOND only. MMseqs2 and BLAST are
       intentionally left for later releases.
 
   --evalue VALUE
@@ -63,6 +58,48 @@ Common options:
   --force
       Replace an existing rnaseq-denovo-annotation-flow output directory.
 
+Key outputs:
+  <outdir>/03_results/coding/proteins.fa
+      Predicted protein FASTA from assembled transcripts.
+
+  <outdir>/03_results/coding/cds.fa
+      Predicted coding sequence FASTA.
+
+  <outdir>/03_results/annotation/protein_hits.tsv
+      DIAMOND homology hits when --protein-db is supplied.
+
+  <outdir>/03_results/annotation/transcript_annotation.tsv
+      Traceable transcript annotation table.
+
+  <outdir>/03_results/gene_sets/denovo_go.gmt
+      Optional GMT for enrichment when --go-map transfers GO terms.
+
+  <outdir>/03_results/gene_sets/denovo_background.tsv
+      Optional background table for de novo enrichment.
+
+  <outdir>/04_reports/
+      annotation_summary.tsv, transcript_stats.tsv, commands.sh,
+      versions.tsv, methods.txt, flow_summary.tsv, and provenance.
+
+Upstream/downstream:
+  Upstream:
+    rnaseq-denovo-assembly-flow provides assembled_transcripts.filtered.fa.
+    User supplies optional protein FASTA and GO map resources.
+
+  Downstream:
+    rnaseq-enrichment-flow can use denovo_go.gmt and denovo_background.tsv
+    only when the same transcript ID space is used in DE results.
+
+Advanced step passthrough:
+  Optional expert slots for native tool parameters. They default to empty
+  and are not needed for normal use.
+
+  @seqkit-transcript-stats-step: ... @: seqkit transcript statistics.
+  @transdecoder-longorfs-step: ... @: TransDecoder.LongOrfs.
+  @transdecoder-predict-step: ... @: TransDecoder.Predict.
+  @diamond-makedb-step: ... @: diamond makedb.
+  @diamond-blastp-step: ... @: diamond blastp.
+
 Input format:
   transcripts.fa:
     FASTA transcript records with stable transcript IDs.
@@ -74,52 +111,13 @@ Input format:
   go_map.tsv:
     subject_id<TAB>go_id<TAB>go_name<TAB>namespace
 
-Main outputs:
-  <outdir>/00_inputs/transcripts.fa
-  <outdir>/00_inputs/protein_db.faa
-  <outdir>/00_inputs/go_map.tsv
-  <outdir>/00_inputs/annotation_inputs.tsv
-
-  <outdir>/03_results/coding/longest_orfs.pep
-  <outdir>/03_results/coding/cds.fa
-  <outdir>/03_results/coding/proteins.fa
-
-  <outdir>/03_results/annotation/protein_hits.tsv
-  <outdir>/03_results/annotation/transcript_annotation.tsv
-  <outdir>/03_results/annotation/id_mapping.tsv
-
-  <outdir>/03_results/gene_sets/denovo_go.gmt
-  <outdir>/03_results/gene_sets/denovo_background.tsv
-      Written only when --go-map is supplied and transferable GO terms exist.
-
-  <outdir>/04_reports/annotation_summary.tsv
-  <outdir>/04_reports/transcript_stats.tsv
-  <outdir>/04_reports/commands.sh
-  <outdir>/04_reports/versions.tsv
-  <outdir>/04_reports/methods.txt
-  <outdir>/04_reports/flow_summary.tsv
-  <outdir>/run.manifest.json
-
-Downstream:
-  rnaseq-enrichment-flow can consume:
-    --gene-sets denovo-annotation-out/03_results/gene_sets/denovo_go.gmt
-    --background denovo-annotation-out/03_results/gene_sets/denovo_background.tsv
-
-  These files are useful only when the GO transfer is biologically appropriate
-  for the project and the same transcript ID space is used in DE results.
-
-Dependencies:
-  taf-transdecoder 6.0.0-r1
-  taf-diamond 2.2.1-r1
-  taf-seqkit 2.13.0-r2
-
 Boundaries:
   This flow does not assemble transcripts, quantify expression, run DE, or
   download Swiss-Prot, NR, eggNOG, InterPro, Pfam, GO, or organism-specific
   databases. DIAMOND hits are homology evidence, not manually curated function.
   Not every transcript will produce an ORF or a reliable annotation.
 
-Detailed manual:
+Detailed documentation:
   https://github.com/taffish/rnaseq-denovo-annotation-flow
 
 Wrapper options:

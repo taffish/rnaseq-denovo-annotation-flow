@@ -1,7 +1,7 @@
 [package]
 name = "rnaseq-denovo-annotation-flow"
 kind = "flow"
-version = "0.1.0"
+version = "0.2.0"
 release = 1
 license = "Apache-2.0"
 main = "src/main.taf"
@@ -26,7 +26,7 @@ description = "TAFFISH RNA-seq de novo annotation flow for TransDecoder ORF pred
 name = "rnaseq-denovo-annotation-flow"
 type = "taffish-flow"
 homepage = "https://github.com/taffish/rnaseq-denovo-annotation-flow"
-version = "0.1.0"
+version = "0.2.0"
 license = "Apache-2.0"
 description = "TAFFISH-maintained de novo RNA-seq transcript annotation flow composed from version-pinned TAFFISH tool apps."
 

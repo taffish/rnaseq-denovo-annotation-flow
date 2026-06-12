@@ -16,13 +16,18 @@ ARGS
 <(--go-map)go-map>
 <(--id-prefix)id-prefix>
   denovo
+<(@:)seqkit-transcript-stats-step>
+<(@:)transdecoder-longorfs-step>
+<(@:)transdecoder-predict-step>
+<(@:)diamond-makedb-step>
+<(@:)diamond-blastp-step>
 
 RUN
 <taffish>
 set -eu
 
 FLOW_NAME="rnaseq-denovo-annotation-flow"
-FLOW_VERSION="0.1.0-r1"
+FLOW_VERSION="0.2.0-r1"
 
 transcripts_arg="::!(--transcripts)transcripts::"
 outdir_arg="::!(--outdir/-o)outdir::"
@@ -147,7 +152,7 @@ esac
 case "$search_engine" in
     diamond) ;;
     mmseqs2|blast)
-        fail "--db-type/--search-engine $search_engine is reserved for a later release; 0.1.0-r1 supports diamond"
+        fail "--db-type/--search-engine $search_engine is reserved for a later release; 0.2.0-r1 supports diamond"
         ;;
     *) fail "--db-type/--search-engine must be diamond" ;;
 esac
@@ -168,7 +173,7 @@ grep '^>' "$transcripts_path" >/dev/null 2>&1 || fail "--transcripts does not lo
 have_protein_db=no
 if [ -n "$protein_db_arg" ]; then
     [ -r "$protein_db_path" ] || fail "cannot read --protein-db: $protein_db_path"
-    grep '^>' "$protein_db_path" >/dev/null 2>&1 || fail "--protein-db must be a protein FASTA file for 0.1.0-r1: $protein_db_path"
+    grep '^>' "$protein_db_path" >/dev/null 2>&1 || fail "--protein-db must be a protein FASTA file for 0.2.0-r1: $protein_db_path"
     have_protein_db=yes
 fi
 
@@ -380,13 +385,13 @@ log "validated $transcript_count transcript(s)"
 step_name="02_transcript_stats"
 step_log="$logs_steps_dir/${step_name}.log"
 transcript_stats_file="$reports_dir/transcript_stats.tsv"
-cmd="taf-seqkit-v2.13.0-r2 seqkit stats -a -T $(sq "$local_transcripts")"
+cmd="taf-seqkit-v2.13.0-r2 seqkit stats -a -T ::(@:)seqkit-transcript-stats-step:: $(sq "$local_transcripts")"
 record_command "$step_name" "$cmd"
 log "START $step_name"
 if {
     printf '# step: %s\n' "$step_name" > "$step_log"
     printf '# command: %s\n' "$cmd" >> "$step_log"
-    [[taf: taf-seqkit-v2.13.0-r2 seqkit stats -a -T '"$local_transcripts"' ]] </dev/null > "$transcript_stats_file" 2>> "$step_log"
+    [[taf: taf-seqkit-v2.13.0-r2 seqkit stats -a -T ::(@:)seqkit-transcript-stats-step:: '"$local_transcripts"' ]] </dev/null > "$transcript_stats_file" 2>> "$step_log"
 }; then
     log "DONE  $step_name"
 else
@@ -397,13 +402,13 @@ fi
 
 step_name="03_transdecoder_longorfs"
 step_log="$logs_steps_dir/${step_name}.log"
-cmd="taf-transdecoder-v6.0.0-r1 TransDecoder.LongOrfs -t $(sq "$local_transcripts") -m $(sq "$min_orf_aa") -O $(sq "$td_dir")"
+cmd="taf-transdecoder-v6.0.0-r1 TransDecoder.LongOrfs ::(@:)transdecoder-longorfs-step:: -t $(sq "$local_transcripts") -m $(sq "$min_orf_aa") -O $(sq "$td_dir")"
 record_command "$step_name" "$cmd"
 log "START $step_name"
 if {
     printf '# step: %s\n' "$step_name"
     printf '# command: %s\n' "$cmd"
-    [[taf: taf-transdecoder-v6.0.0-r1 TransDecoder.LongOrfs -t '"$local_transcripts"' -m '"$min_orf_aa"' -O '"$td_dir"' ]] </dev/null
+    [[taf: taf-transdecoder-v6.0.0-r1 TransDecoder.LongOrfs ::(@:)transdecoder-longorfs-step:: -t '"$local_transcripts"' -m '"$min_orf_aa"' -O '"$td_dir"' ]] </dev/null
 } > "$step_log" 2>&1; then
     log "DONE  $step_name"
 else
@@ -414,13 +419,13 @@ fi
 
 step_name="03_transdecoder_predict"
 step_log="$logs_steps_dir/${step_name}.log"
-cmd="taf-transdecoder-v6.0.0-r1 TransDecoder.Predict -t $(sq "$local_transcripts") --single_best_only --no_refine_starts -O $(sq "$td_dir")"
+cmd="taf-transdecoder-v6.0.0-r1 TransDecoder.Predict ::(@:)transdecoder-predict-step:: -t $(sq "$local_transcripts") --single_best_only --no_refine_starts -O $(sq "$td_dir")"
 record_command "$step_name" "$cmd"
 log "START $step_name"
 if {
     printf '# step: %s\n' "$step_name"
     printf '# command: %s\n' "$cmd"
-    [[taf: taf-transdecoder-v6.0.0-r1 TransDecoder.Predict -t '"$local_transcripts"' --single_best_only --no_refine_starts -O '"$td_dir"' ]] </dev/null
+    [[taf: taf-transdecoder-v6.0.0-r1 TransDecoder.Predict ::(@:)transdecoder-predict-step:: -t '"$local_transcripts"' --single_best_only --no_refine_starts -O '"$td_dir"' ]] </dev/null
 } > "$step_log" 2>&1; then
     log "DONE  $step_name"
 else
@@ -483,13 +488,13 @@ if [ "$have_protein_db" = yes ]; then
     step_name="04_diamond_makedb"
     step_log="$logs_steps_dir/${step_name}.log"
     diamond_db="$similarity_dir/protein_db"
-    cmd="taf-diamond-v2.2.1-r1 diamond makedb --in $(sq "$local_protein_db") --db $(sq "$diamond_db") --threads $(sq "$threads")"
+    cmd="taf-diamond-v2.2.1-r1 diamond makedb ::(@:)diamond-makedb-step:: --in $(sq "$local_protein_db") --db $(sq "$diamond_db") --threads $(sq "$threads")"
     record_command "$step_name" "$cmd"
     log "START $step_name"
     if {
         printf '# step: %s\n' "$step_name"
         printf '# command: %s\n' "$cmd"
-        [[taf: taf-diamond-v2.2.1-r1 diamond makedb --in '"$local_protein_db"' --db '"$diamond_db"' --threads '"$threads"' ]] </dev/null
+        [[taf: taf-diamond-v2.2.1-r1 diamond makedb ::(@:)diamond-makedb-step:: --in '"$local_protein_db"' --db '"$diamond_db"' --threads '"$threads"' ]] </dev/null
     } > "$step_log" 2>&1; then
         log "DONE  $step_name"
     else
@@ -500,13 +505,13 @@ if [ "$have_protein_db" = yes ]; then
 
     step_name="04_diamond_blastp"
     step_log="$logs_steps_dir/${step_name}.log"
-    cmd="taf-diamond-v2.2.1-r1 diamond blastp --db $(sq "$diamond_db") --query $(sq "$proteins_fa") --out $(sq "$raw_hits") --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore stitle --threads $(sq "$threads") --max-target-seqs $(sq "$max_target_seqs") --evalue $(sq "$evalue")"
+    cmd="taf-diamond-v2.2.1-r1 diamond blastp ::(@:)diamond-blastp-step:: --db $(sq "$diamond_db") --query $(sq "$proteins_fa") --out $(sq "$raw_hits") --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore stitle --threads $(sq "$threads") --max-target-seqs $(sq "$max_target_seqs") --evalue $(sq "$evalue")"
     record_command "$step_name" "$cmd"
     log "START $step_name"
     if {
         printf '# step: %s\n' "$step_name"
         printf '# command: %s\n' "$cmd"
-        [[taf: taf-diamond-v2.2.1-r1 diamond blastp --db '"$diamond_db"' --query '"$proteins_fa"' --out '"$raw_hits"' --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore stitle --threads '"$threads"' --max-target-seqs '"$max_target_seqs"' --evalue '"$evalue"' ]] </dev/null
+        [[taf: taf-diamond-v2.2.1-r1 diamond blastp ::(@:)diamond-blastp-step:: --db '"$diamond_db"' --query '"$proteins_fa"' --out '"$raw_hits"' --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore stitle --threads '"$threads"' --max-target-seqs '"$max_target_seqs"' --evalue '"$evalue"' ]] </dev/null
     } > "$step_log" 2>&1; then
         log "DONE  $step_name"
     else
